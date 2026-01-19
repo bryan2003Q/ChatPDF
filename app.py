@@ -3,6 +3,9 @@ import os
 import hashlib
 import chromadb
 import google.generativeai as genai
+import pandas as pd
+import docx
+from pptx import Presentation
 
 from pypdf import PdfReader
 from sentence_transformers import SentenceTransformer
@@ -41,7 +44,7 @@ if "pdf_hash" not in st.session_state:
 # ============================================================
 # FUNCIONES
 # ============================================================
-def hash_pdf(file) -> str:
+def hash_file(file) -> str:
     return hashlib.sha256(file.getvalue()).hexdigest()
 
 def extract_text_from_pdf(pdf_file):
@@ -51,13 +54,79 @@ def extract_text_from_pdf(pdf_file):
     """
     reader = PdfReader(pdf_file)
     text = ""
-
     for i, page in enumerate(reader.pages):
         content = page.extract_text()
         if content:
             text += f"\n[Página {i+1}]\n{content}"
-
     return text
+
+def extract_text_from_docx(docx_file):
+    """Extrae texto de un archivo Word (.docx)."""
+    document = docx.Document(docx_file)
+    # Unimos todos los párrafos con saltos de línea
+    return "\n".join([paragraph.text for paragraph in document.paragraphs])
+
+def extract_text_from_txt(txt_file):
+    """Extrae texto de un archivo de texto plano (.txt)."""
+    # Leemos el archivo como bytes y lo decodificamos
+    return txt_file.getvalue().decode("utf-8")
+
+def extract_text_from_csv(csv_file):
+    """Extrae texto de un archivo CSV de forma robusta."""
+    try:
+        # Intentamos detectar el separador automáticamente (coma, punto y coma, etc.)
+        # y le pedimos que ignore las líneas que tengan errores (on_bad_lines='skip')
+        df = pd.read_csv(csv_file, sep=None, engine='python', on_bad_lines='skip')
+    except Exception as e:
+        # Si todo lo anterior falla, lo leemos como texto plano para no perder la información
+        csv_file.seek(0)
+        return csv_file.getvalue().decode("utf-8")
+    
+    return df.to_string(index=False)
+
+def extract_text_from_excel(excel_file):
+    """Extrae texto de un archivo Excel (.xlsx) recorriendo todas las pestañas."""
+    # Leemos todas las hojas del archivo Excel
+    excel_data = pd.read_excel(excel_file, sheet_name=None)
+    text = ""
+    for sheet_name, df in excel_data.items():
+        text += f"\n[Hoja: {sheet_name}]\n"
+        text += df.to_string(index=False)
+    return text
+
+def extract_text_from_pptx(pptx_file):
+    """Extrae texto de una presentación de PowerPoint (.pptx)."""
+    presentation = Presentation(pptx_file)
+    text = ""
+    for i, slide in enumerate(presentation.slides):
+        text += f"\n[Diapositiva {i+1}]\n"
+        # Recorremos cada forma (shape) dentro de la diapositiva
+        for shape in slide.shapes:
+            if hasattr(shape, "text"):
+                text += shape.text + "\n"
+    return text
+
+def extract_text_by_file_type(uploaded_file):
+    """
+    Función orquestadora que detecta el tipo de archivo y 
+    llama a la función de extracción correspondiente.
+    """
+    extension = uploaded_file.name.split(".")[-1].lower()
+    
+    if extension == "pdf":
+        return extract_text_from_pdf(uploaded_file)
+    elif extension == "docx":
+        return extract_text_from_docx(uploaded_file)
+    elif extension == "txt":
+        return extract_text_from_txt(uploaded_file)
+    elif extension in ["csv"]:
+        return extract_text_from_csv(uploaded_file)
+    elif extension in ["xlsx", "xls"]:
+        return extract_text_from_excel(uploaded_file)
+    elif extension == "pptx":
+        return extract_text_from_pptx(uploaded_file)
+    else:
+        return ""
 
 
 def chunk_text(text):
@@ -225,7 +294,7 @@ def ask_gemini(context, question):
     Llama a Gemini usando el contexto recuperado.
     El prompt fuerza comportamiento RAG (no inventar).
     """
-    model = genai.GenerativeModel("models/gemini-2.5-flash-lite")
+    model = genai.GenerativeModel("models/gemini-2.5-flash")
 
     prompt = f"""
 Eres un asistente que responde SOLO con la información del contexto.
@@ -245,13 +314,17 @@ Pregunta:
 # INTERFAZ
 # ============================================================
 
-st.title("📄 Chat con PDF + ChromaDB + Gemini")
+st.title("📄 Chat con PDF y otros documentos + ChromaDB +Gemini")
 
-uploaded_pdf = st.file_uploader("Sube un PDF", type="pdf")
+# Permitimos subir múltiples tipos de archivos
+uploaded_file = st.file_uploader(
+    "Sube un archivo (PDF, DOCX, XLSX, CSV, TXT, PPTX)", 
+    type=["pdf", "docx", "xlsx", "csv", "txt", "pptx"]
+)
 
 # 🔄 Detectar cambio de PDF y resetear estado
-if uploaded_pdf:
-    current_hash = hash_pdf(uploaded_pdf)
+if uploaded_file:
+    current_hash = hash_file(uploaded_file)
 
     if st.session_state.pdf_hash != current_hash:
         st.session_state.pdf_hash = current_hash
@@ -259,17 +332,21 @@ if uploaded_pdf:
         st.session_state.collection = None
 
 # ------------------------------
-# BOTÓN PROCESAR PDF
+# BOTÓN PROCESAR ARCHIVO
 # ------------------------------
-if uploaded_pdf and not st.session_state.pdf_processed:
-    if st.button("📥 Procesar PDF"):
-        with st.spinner("Procesando PDF..."):
-            text = extract_text_from_pdf(uploaded_pdf)
-            chunks = chunk_text(text)
-            st.session_state.collection = create_chroma_collection(chunks)
-            st.session_state.pdf_processed = True
-
-        st.success(f"PDF procesado ✅ ({len(chunks)} fragmentos)")
+if uploaded_file and not st.session_state.pdf_processed:
+    if st.button("📥 Procesar Archivo"):
+        with st.spinner("Procesando archivo..."):
+            # Usamos la función orquestadora para obtener el texto
+            text = extract_text_by_file_type(uploaded_file)
+            
+            if not text.strip():
+                st.error("No se pudo extraer texto del archivo o el archivo está vacío.")
+            else:
+                chunks = chunk_text(text)
+                st.session_state.collection = create_chroma_collection(chunks)
+                st.session_state.pdf_processed = True
+                st.success(f"Archivo procesado ✅ ({len(chunks)} fragmentos)")
 
 # ------------------------------
 # SECCIÓN DE PREGUNTAS
